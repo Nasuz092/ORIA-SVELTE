@@ -404,7 +404,8 @@ function selectTopFeaturedProduct(catalog, existingArticles, lastMachineCategory
 
 let stickyWorkingEndpoint = null;
 
-async function callGeminiAPI(body, defaultModel = GEMINI_MODEL) {
+async function callGeminiAPI(body, defaultModel = GEMINI_MODEL, excludeModels = []) {
+  const excludedSet = new Set(excludeModels.filter(Boolean));
   const candidateModels = [
     ...new Set([
       defaultModel,
@@ -414,12 +415,12 @@ async function callGeminiAPI(body, defaultModel = GEMINI_MODEL) {
       'gemini-4-argon',
       'gemini-3.8-flash',
       'gemini-3.6-flash'
-    ].filter(Boolean))
+    ].filter((m) => Boolean(m) && !excludedSet.has(m)))
   ];
 
   // Try generativelanguage.googleapis.com across all allowed models first, then aiplatform fallback
   const attemptsList = [];
-  if (stickyWorkingEndpoint) attemptsList.push(stickyWorkingEndpoint);
+  if (stickyWorkingEndpoint && !excludedSet.has(stickyWorkingEndpoint.model)) attemptsList.push(stickyWorkingEndpoint);
   for (const model of candidateModels) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
     if (!attemptsList.some((item) => item.url === url)) attemptsList.push({ model, url });
@@ -507,6 +508,7 @@ async function discoverAutonomousTopic(existingArticles, catalog, forcedPillar =
 
   const forbiddenTech = stats.lastMachineCategory || '';
   const rejectedTopicsHistory = [];
+  const excludedDiscoveryModels = [];
   const MAX_ATTEMPTS = 3;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -567,15 +569,51 @@ Keluarkan HANYA JSON valid:
   "category": "${targetCategory}"
 }`;
 
-    const { res, model: usedModel } = await callGeminiAPI({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { responseMimeType: 'application/json', temperature: 0.75 + attempt * 0.05 }
-    });
+    const { res, model: usedModel } = await callGeminiAPI(
+      {
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.75 + attempt * 0.05,
+          maxOutputTokens: 8192
+        }
+      },
+      GEMINI_MODEL,
+      excludedDiscoveryModels
+    );
 
-    if (!res.ok) throw new Error(`Gagal riset topik (${res.status}): ${await res.text()}`);
+    if (!res.ok) {
+      if (attempt < MAX_ATTEMPTS) {
+        logMessage(`⚠️ [Attempt ${attempt}] Riset topik status ${res.status} pada ${usedModel}. Mencoba model lain...`);
+        excludedDiscoveryModels.push(usedModel);
+        stickyWorkingEndpoint = null;
+        continue;
+      }
+      throw new Error(`Gagal riset topik (${res.status}): ${await res.text()}`);
+    }
+
     const data = await res.json();
     const raw = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const parsed = JSON.parse(raw.trim().replace(/^```json\s*/i, '').replace(/\s*```$/i, ''));
+    const cleaned = raw.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '');
+
+    let parsed;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (parseErr) {
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      try {
+        if (!jsonMatch) throw parseErr;
+        parsed = JSON.parse(jsonMatch[0]);
+      } catch (innerErr) {
+        if (attempt < MAX_ATTEMPTS) {
+          logMessage(`⚠️ [Attempt ${attempt}] JSON riset topik dari ${usedModel} terpotong/tidak valid (${innerErr.message}). Mengalihkan model...`);
+          excludedDiscoveryModels.push(usedModel);
+          stickyWorkingEndpoint = null;
+          continue;
+        }
+        throw new Error(`JSON riset topik tidak valid setelah ${MAX_ATTEMPTS} percobaan: ${innerErr.message}`);
+      }
+    }
 
     const topicTitle = cleanPlainText(parsed.discovered_title || '').replace(/\s*[:|—]\s*/g, ' ').replace(/\s+/g, ' ').trim();
     const primaryKw = parsed.keyword_analysis?.primary_keyword || '';
@@ -706,21 +744,69 @@ Keluarkan hasil dalam JSON valid sesuai schema.`;
         required: ['title', 'slug', 'excerpt', 'category', 'tags', 'reading_time', 'seo_title', 'seo_description', 'seo_keywords', 'content']
       },
       temperature: 0.7,
-      maxOutputTokens: 16384
+      maxOutputTokens: 32768
     }
   };
 
   logMessage(`🤖 Mengirim request ke Gemini (${GEMINI_MODEL}) untuk: "${topicData.title}"...`);
-  const { res: response, model: usedModel } = await callGeminiAPI(requestBody);
-  if (!response || !response.ok) {
-    throw new Error(`Gemini API Error (${response?.status || 'Unknown'}): ${response ? await response.text() : 'No response'}`);
+  let parsed = null;
+  let finalUsedModel = GEMINI_MODEL;
+  const excludedArticleModels = [];
+  const MAX_ARTICLE_ATTEMPTS = 3;
+
+  for (let attempt = 1; attempt <= MAX_ARTICLE_ATTEMPTS; attempt++) {
+    const { res: response, model: usedModel } = await callGeminiAPI(
+      requestBody,
+      GEMINI_MODEL,
+      excludedArticleModels
+    );
+    if (!response || !response.ok) {
+      const status = response?.status || 'Unknown';
+      const errText = response ? await response.text() : 'No response';
+      if (attempt < MAX_ARTICLE_ATTEMPTS) {
+        logMessage(`⚠️ [Attempt ${attempt}] Gemini API Error (${status}) pada ${usedModel}. Mencoba model lain...`);
+        excludedArticleModels.push(usedModel);
+        stickyWorkingEndpoint = null;
+        continue;
+      }
+      throw new Error(`Gemini API Error (${status}): ${errText}`);
+    }
+
+    const result = await response.json();
+    const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawText) {
+      if (attempt < MAX_ARTICLE_ATTEMPTS) {
+        logMessage(`⚠️ [Attempt ${attempt}] ${usedModel} tidak mengembalikan teks konten. Mencoba model lain...`);
+        excludedArticleModels.push(usedModel);
+        stickyWorkingEndpoint = null;
+        continue;
+      }
+      throw new Error('Gemini tidak mengembalikan teks konten!');
+    }
+
+    const cleanJsonStr = rawText.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/i, '');
+    try {
+      parsed = JSON.parse(cleanJsonStr);
+    } catch (parseErr) {
+      const match = cleanJsonStr.match(/\{[\s\S]*\}/);
+      try {
+        if (!match) throw parseErr;
+        parsed = JSON.parse(match[0]);
+      } catch (innerErr) {
+        if (attempt < MAX_ARTICLE_ATTEMPTS) {
+          logMessage(`⚠️ [Attempt ${attempt}] JSON artikel dari ${usedModel} terpotong/tidak valid (${innerErr.message}). Mengalihkan model...`);
+          excludedArticleModels.push(usedModel);
+          stickyWorkingEndpoint = null;
+          continue;
+        }
+        throw new Error(`Format JSON artikel tidak valid: ${innerErr.message}`);
+      }
+    }
+
+    finalUsedModel = usedModel;
+    break;
   }
-
-  const result = await response.json();
-  const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) throw new Error('Gemini tidak mengembalikan teks konten!');
-
-  const parsed = JSON.parse(rawText.trim().replace(/^```json\s*/i, '').replace(/\s*```$/i, ''));
+  const usedModel = finalUsedModel;
   parsed.title = cleanPlainText(parsed.title).replace(/\s*[:|—]\s*/g, ' ').replace(/\s+/g, ' ').trim();
   parsed.seo_title = cleanPlainText(parsed.seo_title).replace(/\s*[:|—]\s*/g, ' ').replace(/\s+/g, ' ').trim();
   parsed.seo_description = cleanPlainText(parsed.seo_description);

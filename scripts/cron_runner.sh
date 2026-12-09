@@ -15,4 +15,5 @@ cd /home/mesinpri/domains/oria.co.id/public_html
 mkdir -p logs
 
 # Eksekusi Autonomous Bot generator (1 artikel per jadwal)
-node scripts/autonomous_article_bot.js --count=1 >> logs/autonomous_bot.log 2>&1
+# stdout dibuang ke /dev/null karena logMessage() sudah menulis langsung ke logs/autonomous_bot.log (menghindari log ganda)
+node scripts/autonomous_article_bot.js --count=1 >/dev/null 2>> logs/autonomous_bot.log
